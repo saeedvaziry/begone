@@ -6,13 +6,11 @@
 
 require_quit "Antigravity" '(.*/)?agy|.*/Antigravity\.app/Contents/.*|.*/\.gemini/antigravity.*'
 
-add "/Applications/Antigravity.app" "$HOME/Applications/Antigravity.app"
+add_app "Antigravity.app"
 add "$HOME/.local/bin/agy" "$HOME/.gemini" "$HOME/.antigravity" "$HOME/.cache/antigravity"
 add "$LIB/Application Support/antigravity" "$LIB/Logs/Antigravity"
-add "$LIB"/{Caches,HTTPStorages,Logs,WebKit,"Saved Application State"}/com.google.antigravity*
-add "$LIB"/Preferences/com.google.antigravity*.plist "$LIB"/Preferences/ByHost/com.google.antigravity*.plist
-add "$CACHE"/com.google.antigravity*
-add "$HOME"/.local/state/nvim/undo/*%.gemini%* "$HOME"/.local/state/nvim/undo/*%.antigravity%*
+add_bundle com.google.antigravity
+add_undo .gemini .antigravity
 add_key "gemini" "antigravity"
 add_ls_handler 'com\.google\.antigravity|^antigravity$'
 add_auth_warning 'Antigravity\.app|com\.google\.antigravity'

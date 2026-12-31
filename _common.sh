@@ -6,7 +6,7 @@
 set -u
 shopt -s nullglob
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
-export HOMEBREW_NO_AUTO_UPDATE=1
+export HOMEBREW_NO_AUTO_UPDATE=1 PYTHONDONTWRITEBYTECODE=1
 
 die() { echo "Error: $*" >&2; exit 1; }
 
@@ -23,24 +23,27 @@ done
 
 LIB="$HOME/Library"
 TMP="$(getconf DARWIN_USER_TEMP_DIR)"; TMP="${TMP%/}"
+CACHE="$(getconf DARWIN_USER_CACHE_DIR)"; CACHE="${CACHE%/}"
 FISH_CONFIG="$HOME/.config/fish/config.fish"
+LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 EXIT_RUNNING=3                              # the tool is open, so nothing was touched
 NOTHING_LEFT="Nothing left to remove for"   # remove-all.sh looks for this line
 
 PATHS=(); EMPTY_DIRS=(); KEY_SERVICES=(); KEY_ACCOUNTS=(); EDIT_FILES=(); EDIT_PATTERNS=()
+AUTH_WARN_KEYS=(); LS_PATTERNS=(); LS_MATCHES=()
 STEP_NAMES=(); STEP_FUNCS=(); STEP_ARGS=(); NOTES=()
 
 _check_safe_path() {
   local p="$1"
   case "$p" in */|*/..|*/../*|*/.) die "refusing unsafe path: $p" ;; esac
   case "$p" in
-    "$LIB"|"$HOME"/.config|"$HOME"/.cache|"$HOME"/.local|"$HOME"/.local/bin|"$HOME"/.local/share|"$HOME"/.local/state|\
+    "$LIB"|"$TMP"|"$CACHE"|"$HOME"/.config|"$HOME"/.cache|"$HOME"/.local|"$HOME"/.local/bin|"$HOME"/.local/share|"$HOME"/.local/state|\
     "$HOME"/.agents|"$HOME"/.agents/skills|"$HOME"/.ssh|"$HOME"/Applications|"$HOME"/Desktop|"$HOME"/Documents|"$HOME"/Downloads)
       die "refusing shared folder: $p" ;;
   esac
   [ "${p%/*}" != "$LIB" ] || die "refusing shared folder: $p"
   case "$p" in
-    "$HOME"/?*|/Applications/?*|/private/tmp/?*|"$TMP"/?*) ;;
+    "$HOME"/?*|/Applications/?*|/private/tmp/?*|"$TMP"/?*|"$CACHE"/?*) ;;
     /usr/local/bin/?*) [ -L "$p" ] || die "refusing to remove a program that isn't a link: $p" ;;
     *) die "refusing path outside the expected folders: $p" ;;
   esac
@@ -97,6 +100,50 @@ add_rc() {
 # add_step DESCRIPTION FUNCTION [ARG]: run a function before anything is deleted.
 add_step() { STEP_NAMES+=("$1"); STEP_FUNCS+=("$2"); STEP_ARGS+=("${3:-}"); }
 
+# add_auth_warning REGEX: remove matching keys from com.apple.universalaccessAuthWarning.
+add_auth_warning() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  local k i dup
+  while IFS= read -r k; do
+    [ -n "$k" ] || continue
+    dup=0
+    for ((i=0; i<${#AUTH_WARN_KEYS[@]}; i++)); do
+      if [ "${AUTH_WARN_KEYS[i]}" = "$k" ]; then dup=1; break; fi
+    done
+    [ "$dup" = 0 ] && AUTH_WARN_KEYS+=("$k")
+  done < <(defaults export com.apple.universalaccessAuthWarning - 2>/dev/null | python3 -c '
+import plistlib, re, sys
+data = sys.stdin.buffer.read()
+if not data: sys.exit(0)
+rx = re.compile(sys.argv[1])
+for k in sorted(plistlib.loads(data).keys()):
+    if rx.search(k): print(k)
+' "$1" 2>/dev/null)
+}
+
+# add_ls_handler REGEX: remove matching LaunchServices URL/type handlers.
+add_ls_handler() {
+  command -v python3 >/dev/null 2>&1 || return 0
+  local line found=0
+  while IFS= read -r line; do
+    [ -n "$line" ] || continue
+    LS_MATCHES+=("$line")
+    found=1
+  done < <(defaults export com.apple.LaunchServices/com.apple.launchservices.secure - 2>/dev/null | python3 -c '
+import plistlib, re, sys
+data = sys.stdin.buffer.read()
+if not data: sys.exit(0)
+rx = re.compile(sys.argv[1], re.I)
+for h in plistlib.loads(data).get("LSHandlers", []):
+    vals = [str(h.get(k, "")) for k in ("LSHandlerRoleAll", "LSHandlerRoleViewer", "LSHandlerRoleEditor", "LSHandlerURLScheme", "LSHandlerContentType")]
+    if any(v and rx.search(v) for v in vals):
+        scheme = h.get("LSHandlerURLScheme") or h.get("LSHandlerContentType") or "?"
+        role = h.get("LSHandlerRoleAll") or h.get("LSHandlerRoleViewer") or h.get("LSHandlerRoleEditor") or "?"
+        print(f"{scheme} -> {role}")
+' "$1" 2>/dev/null)
+  [ "$found" = 1 ] && LS_PATTERNS+=("$1")
+}
+
 note() { NOTES+=("$1"); }
 
 # ── Where macOS apps and package managers put things ──────────
@@ -137,6 +184,7 @@ add_bundle() {
     for kind in "Group Containers" "Application Scripts"; do
       add "$LIB/$kind/$id" "$LIB/$kind/$id".* "$LIB/$kind"/*."$id" "$LIB/$kind"/*."$id".*
     done
+    add "$CACHE/$id" "$CACHE/$id".*
     add_job "$id" "$id.ShipIt"
   done
 }
@@ -304,15 +352,29 @@ forget_prefs() {
   esac
 }
 
+forget_app() {
+  if [[ "$1" == *.app ]] && [ -d "$1" ] && [ -x "$LSREG" ]; then
+    "$LSREG" -u "$1" >/dev/null 2>&1 || true
+  fi
+}
+
 run_removal() {
-  local title="$1" i n tmp rc out failed=0
-  n=$(( ${#PATHS[@]} + ${#EMPTY_DIRS[@]} + ${#KEY_SERVICES[@]} + ${#EDIT_FILES[@]} + ${#STEP_NAMES[@]} ))
+  local title="$1" i n tmp rc out tries touched_services=0 failed=0
+  n=$(( ${#PATHS[@]} + ${#EMPTY_DIRS[@]} + ${#KEY_SERVICES[@]} + ${#EDIT_FILES[@]} + ${#AUTH_WARN_KEYS[@]} + ${#LS_MATCHES[@]} + ${#STEP_NAMES[@]} ))
   if [ "$n" -eq 0 ]; then
     echo "$NOTHING_LEFT $title."
   else
     echo "This will permanently remove $title:"
     for ((i=0; i<${#STEP_NAMES[@]}; i++)); do echo "  step      ${STEP_NAMES[i]}"; done
     for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do echo "  keychain  ${KEY_SERVICES[i]} (${KEY_ACCOUNTS[i]})"; done
+    if [ "${#AUTH_WARN_KEYS[@]}" -gt 0 ]; then
+      echo "  defaults  com.apple.universalaccessAuthWarning"
+      for ((i=0; i<${#AUTH_WARN_KEYS[@]}; i++)); do echo "              - ${AUTH_WARN_KEYS[i]}"; done
+    fi
+    if [ "${#LS_MATCHES[@]}" -gt 0 ]; then
+      echo "  handlers  LaunchServices"
+      for ((i=0; i<${#LS_MATCHES[@]}; i++)); do echo "              - ${LS_MATCHES[i]}"; done
+    fi
     for ((i=0; i<${#EDIT_FILES[@]}; i++)); do
       echo "  lines in  ${EDIT_FILES[i]}"
       grep -E -e "${EDIT_PATTERNS[i]}" "${EDIT_FILES[i]}" | sed 's/^ */              - /'
@@ -335,9 +397,41 @@ run_removal() {
     "${STEP_FUNCS[i]}" "${STEP_ARGS[i]}" || { echo "FAILED: ${STEP_NAMES[i]}"; failed=1; }
   done
   for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do
-    security delete-generic-password -s "${KEY_SERVICES[i]}" -a "${KEY_ACCOUNTS[i]}" >/dev/null 2>&1
+    tries=0
+    while key_exists "${KEY_SERVICES[i]}" "${KEY_ACCOUNTS[i]}" && [ "$tries" -lt 20 ]; do
+      security delete-generic-password -s "${KEY_SERVICES[i]}" -a "${KEY_ACCOUNTS[i]}" >/dev/null 2>&1 || break
+      tries=$((tries + 1))
+    done
     if key_exists "${KEY_SERVICES[i]}" "${KEY_ACCOUNTS[i]}"; then echo "STILL THERE: keychain item ${KEY_SERVICES[i]}"; failed=1; fi
   done
+  if [ "${#AUTH_WARN_KEYS[@]}" -gt 0 ]; then
+    if defaults export com.apple.universalaccessAuthWarning - 2>/dev/null | python3 -c '
+import plistlib, sys
+d = plistlib.loads(sys.stdin.buffer.read())
+for k in sys.argv[1:]: d.pop(k, None)
+sys.stdout.buffer.write(plistlib.dumps(d))
+' "${AUTH_WARN_KEYS[@]}" | defaults import com.apple.universalaccessAuthWarning -; then
+      echo "Cleaned com.apple.universalaccessAuthWarning"
+    else
+      echo "FAILED: could not update com.apple.universalaccessAuthWarning"; failed=1
+    fi
+  fi
+  if [ "${#LS_PATTERNS[@]}" -gt 0 ]; then
+    if defaults export com.apple.LaunchServices/com.apple.launchservices.secure - 2>/dev/null | python3 -c '
+import plistlib, re, sys
+d = plistlib.loads(sys.stdin.buffer.read())
+rxs = [re.compile(p, re.I) for p in sys.argv[1:]]
+def match(h):
+    vals = [str(h.get(k, "")) for k in ("LSHandlerRoleAll", "LSHandlerRoleViewer", "LSHandlerRoleEditor", "LSHandlerURLScheme", "LSHandlerContentType")]
+    return any(v and rx.search(v) for v in vals for rx in rxs)
+d["LSHandlers"] = [h for h in d.get("LSHandlers", []) if not match(h)]
+sys.stdout.buffer.write(plistlib.dumps(d))
+' "${LS_PATTERNS[@]}" | defaults import com.apple.LaunchServices/com.apple.launchservices.secure -; then
+      echo "Cleaned LaunchServices URL handlers"
+    else
+      echo "FAILED: could not update LaunchServices URL handlers"; failed=1
+    fi
+  fi
   for ((i=0; i<${#EDIT_FILES[@]}; i++)); do
     tmp="$(mktemp "${EDIT_FILES[i]}.tmp.XXXXXX")" || tmp=""
     if [ -n "$tmp" ] && cp -p "${EDIT_FILES[i]}" "$tmp"; then
@@ -362,9 +456,14 @@ run_removal() {
   done
   for ((i=0; i<${#PATHS[@]}; i++)); do
     forget_prefs "${PATHS[i]}"
+    forget_app "${PATHS[i]}"
+    case "${PATHS[i]}" in "$LIB"/Services/*) touched_services=1 ;; esac
     rm -rf -- "${PATHS[i]}"
     if [ -e "${PATHS[i]}" ] || [ -L "${PATHS[i]}" ]; then echo "STILL THERE: ${PATHS[i]}"; failed=1; fi
   done
+  if [ "$touched_services" = 1 ] && [ -x /System/Library/CoreServices/pbs ]; then
+    /System/Library/CoreServices/pbs -update >/dev/null 2>&1 || true
+  fi
   for ((i=0; i<${#EMPTY_DIRS[@]}; i++)); do
     if [ -d "${EMPTY_DIRS[i]}" ] && [ -z "$(find "${EMPTY_DIRS[i]}" -mindepth 1 -maxdepth 1 ! -name .DS_Store 2>/dev/null | head -n 1)" ]; then
       rm -f -- "${EMPTY_DIRS[i]}/.DS_Store"

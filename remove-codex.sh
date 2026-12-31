@@ -6,9 +6,11 @@
 # Codex's own background server is stopped by this script. Any other running
 # codex is a session you should quit yourself.
 codex_pids() { # codex_pids server|session
-  local pid rest kind
-  procs '(.*/)?codex(-exec-server|-code-mode-host|-voice-host)?' | while read -r pid rest; do
-    case "$(ps -o args= -p "$pid")" in *" app-server"*) kind=server ;; *) kind=session ;; esac
+  local pid rest args kind
+  procs '(.*/)?codex(-exec-server|-code-mode-host|-voice-host)?|.*/Codex\.app/Contents/.*|.*/Codex Computer Use\.app/Contents/.*|(.*/)?SkyComputerUseService' | while read -r pid rest; do
+    args="$(ps -o args= -p "$pid" 2>/dev/null)" || continue
+    [ -n "$args" ] || continue
+    case "$args" in *" app-server"*) kind=server ;; *) kind=session ;; esac
     if [ "$kind" = "$1" ]; then echo "$pid"; fi
   done
 }
@@ -41,11 +43,12 @@ if [ -d "$LIB/Application Support/OpenAI" ]; then
     add_empty_dir "$LIB/Application Support/OpenAI"
   fi
 fi
-add "$LIB/Caches/Codex" "$LIB"/{Caches,Logs,HTTPStorages,WebKit,"Saved Application State"}/com.openai.codex*
-add "$LIB"/Preferences/com.openai.codex*.plist "$LIB"/Preferences/ByHost/com.openai.codex*.plist
-add "$LIB"/{Caches,HTTPStorages}/com.openai.sky.CUAService* "$LIB/Preferences/com.openai.sky.CUAService.plist" "$LIB"/Preferences/ByHost/com.openai.sky.CUAService*.plist
-add "$LIB"/{"Application Scripts","Group Containers"}/2DC432GLL2.com.openai.sky.CUAService
+add "$LIB/Caches/Codex"
+add_bundle com.openai.codex com.openai.sky.CUAService
 add_undo .codex
+add_key "Codex Auth" "$USER"
+add_ls_handler 'com\.openai\.codex|com\.openai\.sky\.CUAService'
+add_auth_warning '/Applications/Codex\.app|Codex Computer Use\.app|com\.openai\.codex|com\.openai\.sky\.CUAService'
 add_edit "$FISH_CONFIG" '--wraps codex;'
 
 DOCS="$HOME/Documents/Codex"

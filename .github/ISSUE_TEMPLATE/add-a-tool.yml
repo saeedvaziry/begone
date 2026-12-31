@@ -1,0 +1,58 @@
+name: Add a tool
+description: Name an AI provider or tool that begone should be able to remove.
+title: "Add: "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Only the name and website are required, but the paths are what gets a tool added quickly.
+        **Remove tokens, email addresses and anything private before you paste output here.**
+  - type: input
+    id: tool
+    attributes:
+      label: Tool
+      placeholder: Skynet CLI
+    validations:
+      required: true
+  - type: input
+    id: website
+    attributes:
+      label: Website or repo
+      placeholder: https://
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: How did you install it?
+      multiple: true
+      options:
+        - App (.dmg or .zip)
+        - Install script (curl | sh)
+        - Homebrew
+        - npm, bun or pnpm
+        - uv or pipx
+        - Something else
+  - type: textarea
+    id: paths
+    attributes:
+      label: Where does it leave files?
+      description: |
+        Replace NAME and run this. Try the company's name too.
+        `find ~ ~/.config ~/.cache ~/.local/{bin,share,state} ~/Library/* /Applications -maxdepth 1 -iname '*NAME*' 2>/dev/null`
+      render: text
+  - type: textarea
+    id: hooks
+    attributes:
+      label: What else does it touch?
+      description: Keychain items, background jobs, lines in your shell config, or hooks it adds to other agents.
+  - type: textarea
+    id: work
+    attributes:
+      label: Does it keep your own work anywhere?
+      description: For example git worktrees or workspaces. We never delete those if they hold unsaved changes.
+  - type: input
+    id: source
+    attributes:
+      label: Link that confirms the paths
+      description: Uninstall docs, source code or a Homebrew cask, if you know one.

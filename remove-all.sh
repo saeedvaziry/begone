@@ -4,15 +4,25 @@
 # Usage: ./remove-all.sh [--dry-run] [--yes]
 . "$(dirname "$0")/_common.sh"
 
-found=(); clean=""; done_=""; running=""; failed=""
-for script in "$(dirname "$0")"/remove-*.sh; do
+HERE="$(cd "$(dirname "$0")" && pwd)"
+PLANS="$(mktemp -d "$TMP/begone.XXXXXX")" || die "could not create a temp folder"
+trap 'rm -rf -- "$PLANS"' EXIT
+
+echo "Looking for AI tools..." >&2
+names=(); pids=()
+for script in "$HERE"/remove-*.sh; do
   name="$(basename "$script" .sh)"; name="${name#remove-}"
   [ "$name" != all ] || continue
-  if ! out="$(/bin/bash "$script" --dry-run)"; then echo "$out"; die "the $name check failed, so nothing was changed"; fi
-  case "$out" in
-    *"$NOTHING_LEFT"*) clean="$clean $name" ;;
-    *) found+=("$script"); printf '%s\n\n' "${out%Dry run:*}" ;;
-  esac
+  /bin/bash "$script" --dry-run > "$PLANS/$name" 2>"$PLANS/$name.err" &
+  names+=("$name"); pids+=("$!")
+done
+
+found=(); clean=""
+for ((i=0; i<${#names[@]}; i++)); do
+  name="${names[i]}"
+  if ! wait "${pids[i]}"; then cat "$PLANS/$name" "$PLANS/$name.err"; die "checking $name failed, so nothing was changed"; fi
+  if grep -q "^$NOTHING_LEFT" "$PLANS/$name"; then clean="$clean $name"; continue; fi
+  found+=("$name"); grep -v '^Dry run:' "$PLANS/$name"; echo
 done
 
 [ -z "$clean" ] || echo "Nothing found for:$clean"
@@ -20,19 +30,19 @@ if [ "${#found[@]}" -eq 0 ]; then echo "This Mac is clean."; exit 0; fi
 if [ "$DRY_RUN" = 1 ]; then echo "Dry run: nothing was changed."; exit 0; fi
 confirm
 
-for script in "${found[@]}"; do
-  name="$(basename "$script" .sh)"; name="${name#remove-}"
+removed=""; running=""; failed=""
+for name in "${found[@]}"; do
   echo; echo "── $name ──"
-  /bin/bash "$script" --yes; rc=$?
+  /bin/bash "$HERE/remove-$name.sh" --yes; rc=$?
   case "$rc" in
-    0) done_="$done_ $name" ;;
+    0) removed="$removed $name" ;;
     "$EXIT_RUNNING") running="$running $name" ;;
     *) failed="$failed $name" ;;
   esac
 done
 
 echo
-[ -z "$done_" ] || echo "Removed:$done_"
+[ -z "$removed" ] || echo "Removed:$removed"
 [ -z "$running" ] || echo "Skipped, still running (quit them, then run this again):$running"
 [ -z "$failed" ] || echo "Not fully removed (see above):$failed"
 [ -z "$running$failed" ]

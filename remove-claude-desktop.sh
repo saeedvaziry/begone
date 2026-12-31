@@ -9,8 +9,19 @@ add_brew claude
 add_app "Claude.app"
 add_bundle com.anthropic.claudefordesktop
 add "$LIB/Application Support/Claude" "$LIB/Logs/Claude" "$LIB/Caches/claude-hostloop-plugins"
+add "$LIB"/Services/"Claude - "*.workflow
 add "$HOME/Downloads/Claude.dmg" "$HOME"/Downloads/Claude\ \([0-9]*\).dmg
 add_key "Claude Safe Storage" "Claude Key"
+add_ls_handler 'com\.anthropic\.claudefordesktop|^claude$'
+add_auth_warning '/Applications/Claude\.app|com\.anthropic\.claudefordesktop'
+
+diags=(/Library/Logs/DiagnosticReports/Claude_*)
+if [ "${#diags[@]}" -gt 0 ]; then
+  note "System diagnostic reports need sudo to delete: sudo rm -f /Library/Logs/DiagnosticReports/Claude_*"
+fi
+if [ -e "$HOME/.Trash/Claude.app" ] || { [ ! -e "/Applications/Claude.app" ] && [ ! -r "$HOME/.Trash" ]; }; then
+  note "If Claude.app is in the Trash, empty the Trash to remove it completely."
+fi
 
 # Only the cached files that mention the Sift host, not Brave's whole cache.
 BRAVE="$LIB/Caches/BraveSoftware/Brave-Browser"
