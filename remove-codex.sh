@@ -5,16 +5,19 @@
 
 # Codex's own background server is stopped by this script. Any other running
 # codex is a session you should quit yourself.
+CODEX='(.*/)?codex(-exec-server|-code-mode-host|-voice-host)?|.*/Codex\.app/Contents/.*|.*/Codex Computer Use\.app/Contents/.*|(.*/)?SkyComputerUseService'
 codex_pids() { # codex_pids server|session
   local pid rest args kind
-  procs '(.*/)?codex(-exec-server|-code-mode-host|-voice-host)?|.*/Codex\.app/Contents/.*|.*/Codex Computer Use\.app/Contents/.*|(.*/)?SkyComputerUseService' | while read -r pid rest; do
+  procs "$CODEX" | while read -r pid rest; do
     args="$(ps -o args= -p "$pid" 2>/dev/null)" || continue
     [ -n "$args" ] || continue
     case "$args" in *" app-server"*) kind=server ;; *) kind=session ;; esac
     if [ "$kind" = "$1" ]; then echo "$pid"; fi
   done
 }
-sessions="$(codex_pids session)"
+if [ "$QUIT" = 1 ]; then require_quit "Codex" "$CODEX"; fi   # --quit takes the server and the sessions
+sessions=""; servers=""
+if [ -z "$QUIT_REGEX" ]; then sessions="$(codex_pids session)"; servers="$(codex_pids server)"; fi
 if [ -n "$sessions" ]; then
   echo "Codex is still running (process $(echo $sessions))."
   stop_unless_dry_run "Codex"
@@ -28,7 +31,6 @@ stop_server() {
   [ -z "$pids" ] || kill -KILL $pids 2>/dev/null
   sleep 1; [ -z "$(codex_pids server)" ]
 }
-servers="$(codex_pids server)"
 if [ -n "$servers" ]; then add_step "stop the Codex background server (process $(echo $servers))" stop_server; fi
 
 add_brew codex codex-app

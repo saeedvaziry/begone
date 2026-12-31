@@ -10,12 +10,13 @@ export HOMEBREW_NO_AUTO_UPDATE=1 PYTHONDONTWRITEBYTECODE=1
 
 die() { echo "Error: $*" >&2; exit 1; }
 
-DRY_RUN=0; ASSUME_YES=0
+DRY_RUN=0; ASSUME_YES=0; QUIT=0
 for arg in "$@"; do
   case "$arg" in
     --dry-run) DRY_RUN=1 ;;
     --yes) ASSUME_YES=1 ;;
-    *) echo "Usage: $0 [--dry-run] [--yes]"; exit 2 ;;
+    --quit) QUIT=1 ;;
+    *) echo "Usage: $0 [--dry-run] [--quit] [--yes]"; exit 2 ;;
   esac
 done
 [ "$EUID" -ne 0 ] || die "run this as yourself, not with sudo"
@@ -26,12 +27,12 @@ TMP="$(getconf DARWIN_USER_TEMP_DIR)"; TMP="${TMP%/}"
 CACHE="$(getconf DARWIN_USER_CACHE_DIR)"; CACHE="${CACHE%/}"
 FISH_CONFIG="$HOME/.config/fish/config.fish"
 LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-EXIT_RUNNING=3                              # the tool is open, so nothing was touched
+EXIT_RUNNING=3                              # the tool is open, so nothing was deleted
 NOTHING_LEFT="Nothing left to remove for"   # remove-all.sh looks for this line
 
 PATHS=(); EMPTY_DIRS=(); KEY_SERVICES=(); KEY_ACCOUNTS=(); EDIT_FILES=(); EDIT_PATTERNS=()
 AUTH_WARN_KEYS=(); LS_PATTERNS=(); LS_MATCHES=()
-STEP_NAMES=(); STEP_FUNCS=(); STEP_ARGS=(); NOTES=()
+STEP_NAMES=(); STEP_FUNCS=(); STEP_ARGS=(); NOTES=(); QUIT_NAME=""; QUIT_REGEX=""
 
 _check_safe_path() {
   local p="$1"
@@ -164,6 +165,14 @@ note_hooks() {
            "$HOME"/.cursor/{hooks.json,mcp.json} "$HOME"/.factory/{settings.json,hooks.json} "$HOME"/.qwen/settings.json \
            "$HOME"/.kimi-code/config.toml "$HOME"/.vibe/hooks.toml "$HOME"/.config/devin/config.json "$HOME"/.config/opencode/{tui,opencode}.json; do
     if grep -qE -e "$2" "$f" 2>/dev/null; then note "$f still has hooks or entries from $1. Delete them by hand if you keep that agent."; fi
+  done
+}
+
+# note_rc NAME REGEX: warn about blocks in shell or ssh startup files that are not safe to cut line by line.
+note_rc() {
+  local f
+  for f in "$FISH_CONFIG" "$HOME"/.{zshrc,zprofile,zshenv,bashrc,bash_profile,bash_login,profile} "$HOME/.ssh/config"; do
+    if grep -qE -e "$2" "$f" 2>/dev/null; then note "$f still has a block from $1. Delete it by hand."; fi
   done
 }
 
@@ -371,17 +380,64 @@ procs() { ps -axo pid=,comm= | grep -E -e "^ *[0-9]+ ($1)\$"; }
 # script_procs REGEX: the same for scripts that show up as node, bun or python.
 script_procs() { ps -axo pid=,args= | grep -E -e "^ *[0-9]+ ([^ ]*/)?(node|bun|deno|[Pp]ython[0-9.]*)( -[^ ]+)* ($1)( |\$)" | cut -c1-160; }
 
-# require_quit NAME REGEX [HOW]: stop here if the program is still running.
+# exact_procs REGEX: only your own processes, and for scripts only if the script itself matches.
+# The two above may match too much, which is fine for a warning but not for killing.
+exact_procs() {
+  { ps -xo pid=,comm= | sed 's/^ *//'
+    ps -xo pid=,args= | awk '$2 ~ /(^|\/)(node|bun|deno|[Pp]ython[0-9.]*)$/ { i = 3; while ($i ~ /^-/) i++; print $1, $i }'
+  } | grep -E -e "^[0-9]+ ($1)\$"
+}
+
+# inside_of REGEX: true if this script was started from a matching program.
+inside_of() {
+  local pid=$$ found; found="$(procs "$1"; script_procs "$1")"
+  while [ "${pid:-0}" -gt 1 ]; do
+    if printf '%s\n' "$found" | grep -qE "^ *$pid "; then return 0; fi
+    pid="$(ps -o ppid= -p "$pid" | tr -d ' ')"
+  done
+  return 1
+}
+
+# quit_program: ask QUIT_REGEX's processes to quit, then force the ones still there after 5 seconds.
+quit_program() {
+  local signal i pids
+  for signal in TERM KILL; do
+    if inside_of "$QUIT_REGEX"; then return 1; fi
+    pids="$(exact_procs "$QUIT_REGEX" | awk '{ print $1 }')"
+    # shellcheck disable=SC2086  # one word per process id
+    [ -z "$pids" ] || kill -s "$signal" $pids 2>/dev/null
+    for i in 1 2 3 4 5; do
+      [ -n "$(procs "$QUIT_REGEX"; script_procs "$QUIT_REGEX")" ] || return 0
+      sleep 1
+    done
+  done
+  return 1
+}
+
+# require_quit NAME REGEX [HOW]: stop here if the program is still running, or plan to quit it with --quit.
 require_quit() {
-  local found; found="$(procs "$2"; script_procs "$2")"
+  local found exact pid rest unsure=""; found="$(procs "$2"; script_procs "$2")"
   [ -n "$found" ] || return 0
+  if [ "$QUIT" = 1 ]; then
+    if inside_of "$2"; then
+      echo "This script is running inside $1, so it can't quit it. Run it from another terminal."
+    else
+      exact="$(exact_procs "$2")"
+      while read -r pid rest; do
+        if ! printf '%s\n' "$exact" | grep -q "^$pid " && ps -p "$pid" >/dev/null; then unsure=1; fi
+      done < <(printf '%s\n' "$found")
+      if [ -z "$unsure" ]; then QUIT_NAME="$1"; QUIT_REGEX="$2"; return 0; fi
+      echo "Some of these may not be $1, or belong to another user, so --quit leaves them alone."
+    fi
+  fi
   echo "$1 is still running:"; echo "$found"
   [ -z "${3:-}" ] || echo "To stop it: $3"
   stop_unless_dry_run "$1"
 }
 stop_unless_dry_run() {
   if [ "$DRY_RUN" = 1 ]; then echo "(A real run would stop here until you quit it.)"; echo; return 0; fi
-  echo "Error: quit $1, then run this again" >&2; exit "$EXIT_RUNNING"
+  local hint=""; [ "$QUIT" = 1 ] || hint=" (or add --quit)"
+  echo "Error: quit $1, then run this again$hint" >&2; exit "$EXIT_RUNNING"
 }
 
 # confirm: ask for a typed "yes", unless --yes was given.
@@ -414,6 +470,7 @@ run_removal() {
     echo "$NOTHING_LEFT $title."
   else
     echo "This will permanently remove $title:"
+    [ -z "$QUIT_REGEX" ] || exact_procs "$QUIT_REGEX" | sort -un | sed 's/^/  quit      /'
     for ((i=0; i<${#STEP_NAMES[@]}; i++)); do echo "  step      ${STEP_NAMES[i]}"; done
     for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do echo "  keychain  ${KEY_SERVICES[i]} (${KEY_ACCOUNTS[i]:-every account})"; done
     if [ "${#AUTH_WARN_KEYS[@]}" -gt 0 ]; then
@@ -442,7 +499,17 @@ run_removal() {
   if [ "$DRY_RUN" = 1 ]; then echo "Dry run: nothing was changed."; return 0; fi
 
   confirm
+  # Background jobs go first, or they would start the program again.
   for ((i=0; i<${#STEP_FUNCS[@]}; i++)); do
+    [ "${STEP_FUNCS[i]}" = _stop_job ] || continue
+    _stop_job "${STEP_ARGS[i]}" || { echo "FAILED: ${STEP_NAMES[i]}"; failed=1; }
+  done
+  if [ -n "$QUIT_REGEX" ]; then
+    echo "Quitting $QUIT_NAME..."
+    quit_program || { echo "Error: could not quit $QUIT_NAME, so nothing was deleted" >&2; exit "$EXIT_RUNNING"; }
+  fi
+  for ((i=0; i<${#STEP_FUNCS[@]}; i++)); do
+    [ "${STEP_FUNCS[i]}" != _stop_job ] || continue
     "${STEP_FUNCS[i]}" "${STEP_ARGS[i]}" || { echo "FAILED: ${STEP_NAMES[i]}"; failed=1; }
   done
   for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do

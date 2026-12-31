@@ -8,6 +8,6 @@ add_brew ollama ollama-app ollama-binary
 add_job com.ollama.ollama homebrew.mxcl.ollama
 add_app "Ollama.app"
 add_bundle com.electron.ollama
-add "$LIB/Application Support/Ollama" "$HOME/.ollama"
+add "$LIB/Application Support/Ollama" "$LIB/Caches/ollama" "$HOME/.ollama"
 
 run_removal "Ollama"

@@ -1,9 +1,10 @@
 #!/bin/bash
 # Runs every other remove-*.sh in this folder: shows everything first, asks once, then removes.
 # A tool that is still open is skipped, and the rest carry on.
-# Usage: ./remove-all.sh [--dry-run] [--yes]
+# Usage: ./remove-all.sh [--dry-run] [--quit] [--yes]
 . "$(dirname "$0")/_common.sh"
 
+quit=(); [ "$QUIT" = 0 ] || quit=(--quit)
 HERE="$(cd "$(dirname "$0")" && pwd)"
 PLANS="$(mktemp -d "$TMP/begone.XXXXXX")" || die "could not create a temp folder"
 trap 'rm -rf -- "$PLANS"' EXIT
@@ -13,7 +14,7 @@ names=(); pids=()
 for script in "$HERE"/remove-*.sh; do
   name="$(basename "$script" .sh)"; name="${name#remove-}"
   [ "$name" != all ] || continue
-  /bin/bash "$script" --dry-run > "$PLANS/$name" 2>"$PLANS/$name.err" &
+  /bin/bash "$script" --dry-run ${quit[@]+"${quit[@]}"} > "$PLANS/$name" 2>"$PLANS/$name.err" &
   names+=("$name"); pids+=("$!")
 done
 
@@ -33,7 +34,7 @@ confirm
 removed=""; running=""; failed=""
 for name in "${found[@]}"; do
   echo; echo "── $name ──"
-  /bin/bash "$HERE/remove-$name.sh" --yes; rc=$?
+  /bin/bash "$HERE/remove-$name.sh" --yes ${quit[@]+"${quit[@]}"}; rc=$?
   case "$rc" in
     0) removed="$removed $name" ;;
     "$EXIT_RUNNING") running="$running $name" ;;
@@ -43,6 +44,6 @@ done
 
 echo
 [ -z "$removed" ] || echo "Removed:$removed"
-[ -z "$running" ] || echo "Skipped, still running (quit them, then run this again):$running"
+[ -z "$running" ] || echo "Skipped, still running (see above):$running"
 [ -z "$failed" ] || echo "Not fully removed (see above):$failed"
 [ -z "$running$failed" ]

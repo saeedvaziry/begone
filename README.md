@@ -31,6 +31,8 @@ macOS only. Quit the tools first, then run this from the repo folder:
 
 `ls remove-*.sh` lists every tool it knows.
 
+A tool that's still running is left alone. Add `--quit` to close it first: the dry run lists what it would stop, and anything still open after 5 seconds is killed, so unfinished work in it is lost. It never kills the tool you run it from.
+
 **What stays:** your projects and the agent files inside them, git worktrees with uncommitted or unpushed work, shared skills in `~/.agents`, and terminals and editors that only host agents, like Muxy, Herdr, Warp and Zed.
 
 ## Is one missing?
