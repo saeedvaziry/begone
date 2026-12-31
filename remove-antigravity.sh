@@ -1,15 +1,23 @@
 #!/bin/bash
-# Removes Google Antigravity (the agy CLI), its login and every past conversation.
-# ~/.gemini goes too: only Antigravity uses it on this Mac.
+# Removes Google Antigravity (the app, the IDE and the agy CLI), its login and every past conversation.
 # Usage: ./remove-antigravity.sh [--dry-run]
 . "$(dirname "$0")/_common.sh"
 
-require_quit "Antigravity" '(.*/)?agy|.*/Antigravity\.app/Contents/.*|.*/\.gemini/antigravity.*'
+require_quit "Antigravity" '(.*/)?agy|.*/Antigravity( IDE)?\.app/Contents/.*|.*/\.gemini/antigravity.*'
 
-add_app "Antigravity.app"
-add "$HOME/.local/bin/agy" "$HOME/.gemini" "$HOME/.antigravity" "$HOME/.cache/antigravity"
-add "$LIB/Application Support/antigravity" "$LIB/Logs/Antigravity"
-add_bundle com.google.antigravity
+add_brew antigravity antigravity-ide antigravity-cli
+add_app "Antigravity.app" "Antigravity IDE.app"
+add "$HOME/.local/bin/agy" "$HOME/.antigravity" "$HOME/.cache/antigravity" "$HOME/.antigravity-ide" "$HOME/.antigravity-ide-server"
+
+# Gemini CLI uses ~/.gemini too, so take all of it only if Gemini CLI isn't there.
+if [ -e "$HOME/.gemini/settings.json" ] || [ -e "$HOME/.gemini/oauth_creds.json" ] || [ -e "$HOME/.gemini/google_accounts.json" ]; then
+  add "$HOME/.gemini"/antigravity* "$HOME/.gemini/config"
+  note "the rest of $HOME/.gemini belongs to Gemini CLI. Run ./remove-gemini.sh to remove it too."
+else
+  add "$HOME/.gemini"
+fi
+add "$LIB/Application Support/antigravity" "$LIB/Application Support/Antigravity IDE" "$LIB/Logs/Antigravity"
+add_bundle com.google.antigravity com.google.antigravity-ide
 add_undo .gemini .antigravity
 add_key "gemini" "antigravity"
 add_ls_handler 'com\.google\.antigravity|^antigravity$'

@@ -73,10 +73,10 @@ add_empty_dir() {
   done
 }
 
-key_exists() { security find-generic-password -s "$1" -a "$2" >/dev/null 2>&1; }
+key_exists() { security find-generic-password -s "$1" ${2:+-a "$2"} >/dev/null 2>&1; }
 
-# add_key SERVICE ACCOUNT: remove one keychain item.
-add_key() { if key_exists "$1" "$2"; then KEY_SERVICES+=("$1"); KEY_ACCOUNTS+=("$2"); fi; }
+# add_key SERVICE [ACCOUNT]: remove one keychain item, or every account of a service only this tool uses.
+add_key() { if key_exists "$1" "${2:-}"; then KEY_SERVICES+=("$1"); KEY_ACCOUNTS+=("${2:-}"); fi; }
 
 # add_edit FILE REGEX: remove matching lines from a config file safely (atomic replace, no .bak leftovers).
 add_edit() {
@@ -94,6 +94,16 @@ add_rc() {
   for f in "$FISH_CONFIG" "$HOME"/.config/fish/conf.d/*.fish "$HOME"/.zshrc "$HOME"/.zprofile "$HOME"/.zshenv \
            "$HOME"/.bashrc "$HOME"/.bash_profile "$HOME"/.profile; do
     add_edit "$f" "$1"
+  done
+}
+
+# add_rc_path FOLDER...: remove PATH lines that add only this folder, e.g. '.kilo/bin'.
+# A line that also adds something else stays: a missing folder in PATH is harmless.
+add_rc_path() {
+  local dir q="[\"']?"
+  for dir in "$@"; do
+    dir="[^\"' :]*/${dir//./\\.}"
+    add_rc "^ *(export )?PATH=$q($dir:\\\$PATH|\\\$PATH:$dir)$q *\$|^ *fish_add_path( -[a-zA-Z-]+)* $q$dir$q *\$|^ *set -gx PATH ($q$dir$q \\\$PATH|\\\$PATH $q$dir$q) *\$"
   done
 }
 
@@ -146,7 +156,24 @@ for h in plistlib.loads(data).get("LSHandlers", []):
 
 note() { NOTES+=("$1"); }
 
+# note_hooks NAME REGEX: warn when other agents' settings still call this tool.
+# They hold your own settings too, so they are not edited here.
+note_hooks() {
+  local f
+  for f in "$HOME"/.claude/settings.json "$HOME"/.codex/{hooks.json,config.toml} "$HOME"/.gemini/{settings.json,config/hooks.json} \
+           "$HOME"/.cursor/{hooks.json,mcp.json} "$HOME"/.factory/{settings.json,hooks.json} "$HOME"/.qwen/settings.json \
+           "$HOME"/.kimi-code/config.toml "$HOME"/.vibe/hooks.toml "$HOME"/.config/devin/config.json "$HOME"/.config/opencode/{tui,opencode}.json; do
+    if grep -qE -e "$2" "$f" 2>/dev/null; then note "$f still has hooks or entries from $1. Delete them by hand if you keep that agent."; fi
+  done
+}
+
 # ── Where macOS apps and package managers put things ──────────
+
+# add_bin_if NAME TEXT: remove ~/.local/bin/NAME only if TEXT is in it, for names other programs use too.
+add_bin_if() {
+  local f="$HOME/.local/bin/$1"
+  if [ -f "$f" ] && grep -qaF -e "$2" "$f"; then add "$f"; fi
+}
 
 # add_links DIR...: remove commands in the bin folders that are links into DIR.
 # Going by the target, not the name, keeps other programs with the same name safe.
@@ -170,6 +197,19 @@ add_app() {
   for app in "$@"; do
     for dir in /Applications "$HOME/Applications"; do add "$dir/$app"; done
     add_links "/Applications/$app" "$HOME/Applications/$app"
+  done
+}
+
+# add_app_id NAME.app ID...: the same, only if the app has one of these bundle ids.
+add_app_id() {
+  local app="$1" dir id; shift
+  for dir in /Applications "$HOME/Applications"; do
+    [ -d "$dir/$app" ] || continue
+    for id in "$@"; do
+      if [ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$dir/$app/Contents/Info.plist" 2>/dev/null)" = "$id" ]; then
+        add "$dir/$app"; add_links "$dir/$app"
+      fi
+    done
   done
 }
 
@@ -206,6 +246,13 @@ add_job() {
     if launchctl print "gui/$UID/$label" >/dev/null 2>&1; then add_step "unregister the background job $label" _stop_job "$label"; fi
     add "$LIB/LaunchAgents/$label.plist"
   done
+}
+
+# add_jobs_like PREFIX: the same for every job whose label starts with PREFIX.
+add_jobs_like() {
+  local label
+  while IFS= read -r label; do add_job "$label"; done < <(launchctl list 2>/dev/null | awk -v p="$1" 'index($3, p) == 1 { print $3 }')
+  add "$LIB/LaunchAgents/$1"*.plist
 }
 
 _brew_cask() { brew uninstall --cask "$1"; }
@@ -306,12 +353,13 @@ add_work() {
   return "$kept"
 }
 
-# add_home DIR SUB: remove DIR, but if DIR/SUB holds unsaved work, only what is around it.
+# add_home DIR SUB...: remove DIR. If a SUB in it holds unsaved work, keep that SUB.
 add_home() {
-  local child
-  if add_work "$1/$2"; then add "$1"; return; fi
-  for child in "$1"/* "$1"/.[!.]* "$1"/..?*; do
-    [ "$child" = "$1/$2" ] || add "$child"
+  local dir="$1" sub kept="/" child; shift
+  for sub in "$@"; do add_work "$dir/$sub" || kept="$kept${sub%%/*}/"; done
+  if [ "$kept" = "/" ]; then add "$dir"; return; fi
+  for child in "$dir"/* "$dir"/.[!.]* "$dir"/..?*; do
+    case "$kept" in */"${child##*/}"/*) ;; *) add "$child" ;; esac
   done
 }
 
@@ -323,11 +371,12 @@ procs() { ps -axo pid=,comm= | grep -E -e "^ *[0-9]+ ($1)\$"; }
 # script_procs REGEX: the same for scripts that show up as node, bun or python.
 script_procs() { ps -axo pid=,args= | grep -E -e "^ *[0-9]+ ([^ ]*/)?(node|bun|deno|[Pp]ython[0-9.]*)( -[^ ]+)* ($1)( |\$)" | cut -c1-160; }
 
-# require_quit NAME REGEX: stop here if the program is still running.
+# require_quit NAME REGEX [HOW]: stop here if the program is still running.
 require_quit() {
   local found; found="$(procs "$2"; script_procs "$2")"
   [ -n "$found" ] || return 0
   echo "$1 is still running:"; echo "$found"
+  [ -z "${3:-}" ] || echo "To stop it: $3"
   stop_unless_dry_run "$1"
 }
 stop_unless_dry_run() {
@@ -366,7 +415,7 @@ run_removal() {
   else
     echo "This will permanently remove $title:"
     for ((i=0; i<${#STEP_NAMES[@]}; i++)); do echo "  step      ${STEP_NAMES[i]}"; done
-    for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do echo "  keychain  ${KEY_SERVICES[i]} (${KEY_ACCOUNTS[i]})"; done
+    for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do echo "  keychain  ${KEY_SERVICES[i]} (${KEY_ACCOUNTS[i]:-every account})"; done
     if [ "${#AUTH_WARN_KEYS[@]}" -gt 0 ]; then
       echo "  defaults  com.apple.universalaccessAuthWarning"
       for ((i=0; i<${#AUTH_WARN_KEYS[@]}; i++)); do echo "              - ${AUTH_WARN_KEYS[i]}"; done
@@ -399,7 +448,7 @@ run_removal() {
   for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do
     tries=0
     while key_exists "${KEY_SERVICES[i]}" "${KEY_ACCOUNTS[i]}" && [ "$tries" -lt 20 ]; do
-      security delete-generic-password -s "${KEY_SERVICES[i]}" -a "${KEY_ACCOUNTS[i]}" >/dev/null 2>&1 || break
+      security delete-generic-password -s "${KEY_SERVICES[i]}" ${KEY_ACCOUNTS[i]:+-a "${KEY_ACCOUNTS[i]}"} >/dev/null 2>&1 || break
       tries=$((tries + 1))
     done
     if key_exists "${KEY_SERVICES[i]}" "${KEY_ACCOUNTS[i]}"; then echo "STILL THERE: keychain item ${KEY_SERVICES[i]}"; failed=1; fi
