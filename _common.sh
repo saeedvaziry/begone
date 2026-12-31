@@ -1,0 +1,382 @@
+# Shared by the remove-*.sh scripts. Not meant to be run on its own.
+# Each script lists what to remove, then calls run_removal, which shows the
+# list, asks for a typed "yes", removes everything and checks the result.
+# Everything that isn't there is ignored, so list every known location.
+
+set -u
+shopt -s nullglob
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin"
+export HOMEBREW_NO_AUTO_UPDATE=1
+
+die() { echo "Error: $*" >&2; exit 1; }
+
+DRY_RUN=0; ASSUME_YES=0
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=1 ;;
+    --yes) ASSUME_YES=1 ;;
+    *) echo "Usage: $0 [--dry-run] [--yes]"; exit 2 ;;
+  esac
+done
+[ "$EUID" -ne 0 ] || die "run this as yourself, not with sudo"
+[ -n "${HOME:-}" ] && [ -d "$HOME" ] || die "HOME is not set"
+
+LIB="$HOME/Library"
+TMP="$(getconf DARWIN_USER_TEMP_DIR)"; TMP="${TMP%/}"
+FISH_CONFIG="$HOME/.config/fish/config.fish"
+EXIT_RUNNING=3                              # the tool is open, so nothing was touched
+NOTHING_LEFT="Nothing left to remove for"   # remove-all.sh looks for this line
+
+PATHS=(); EMPTY_DIRS=(); KEY_SERVICES=(); KEY_ACCOUNTS=(); EDIT_FILES=(); EDIT_PATTERNS=()
+STEP_NAMES=(); STEP_FUNCS=(); STEP_ARGS=(); NOTES=()
+
+_check_safe_path() {
+  local p="$1"
+  case "$p" in */|*/..|*/../*|*/.) die "refusing unsafe path: $p" ;; esac
+  case "$p" in
+    "$LIB"|"$HOME"/.config|"$HOME"/.cache|"$HOME"/.local|"$HOME"/.local/bin|"$HOME"/.local/share|"$HOME"/.local/state|\
+    "$HOME"/.agents|"$HOME"/.agents/skills|"$HOME"/.ssh|"$HOME"/Applications|"$HOME"/Desktop|"$HOME"/Documents|"$HOME"/Downloads)
+      die "refusing shared folder: $p" ;;
+  esac
+  [ "${p%/*}" != "$LIB" ] || die "refusing shared folder: $p"
+  case "$p" in
+    "$HOME"/?*|/Applications/?*|/private/tmp/?*|"$TMP"/?*) ;;
+    /usr/local/bin/?*) [ -L "$p" ] || die "refusing to remove a program that isn't a link: $p" ;;
+    *) die "refusing path outside the expected folders: $p" ;;
+  esac
+}
+
+# add PATH...: remove these files or folders. Missing ones are ignored.
+add() {
+  local p i dup
+  for p in "$@"; do
+    [ -e "$p" ] || [ -L "$p" ] || continue
+    _check_safe_path "$p"
+    dup=0
+    for ((i=0; i<${#PATHS[@]}; i++)); do
+      if [ "${PATHS[i]}" = "$p" ]; then dup=1; break; fi
+    done
+    [ "$dup" = 0 ] && PATHS+=("$p")
+  done
+}
+
+# add_empty_dir DIR...: remove a folder after deletions only if nothing (except .DS_Store) remains.
+add_empty_dir() {
+  local p
+  for p in "$@"; do
+    [ -d "$p" ] && [ ! -L "$p" ] || continue
+    _check_safe_path "$p"
+    EMPTY_DIRS+=("$p")
+  done
+}
+
+key_exists() { security find-generic-password -s "$1" -a "$2" >/dev/null 2>&1; }
+
+# add_key SERVICE ACCOUNT: remove one keychain item.
+add_key() { if key_exists "$1" "$2"; then KEY_SERVICES+=("$1"); KEY_ACCOUNTS+=("$2"); fi; }
+
+# add_edit FILE REGEX: remove matching lines from a config file safely (atomic replace, no .bak leftovers).
+add_edit() {
+  if [ -f "$1" ] && grep -qE -e "$2" "$1"; then
+    EDIT_FILES+=("$(readlink -f "$1")"); EDIT_PATTERNS+=("$2")   # a linked dotfile stays a link
+    if [ "$1" = "$FISH_CONFIG" ] && [ -e "$HOME/.cache/fish/env-for-zsh" ]; then
+      add "$HOME/.cache/fish/env-for-zsh"
+    fi
+  fi
+}
+
+# add_rc REGEX: the same, in every shell startup file.
+add_rc() {
+  local f
+  for f in "$FISH_CONFIG" "$HOME"/.config/fish/conf.d/*.fish "$HOME"/.zshrc "$HOME"/.zprofile "$HOME"/.zshenv \
+           "$HOME"/.bashrc "$HOME"/.bash_profile "$HOME"/.profile; do
+    add_edit "$f" "$1"
+  done
+}
+
+# add_step DESCRIPTION FUNCTION [ARG]: run a function before anything is deleted.
+add_step() { STEP_NAMES+=("$1"); STEP_FUNCS+=("$2"); STEP_ARGS+=("${3:-}"); }
+
+note() { NOTES+=("$1"); }
+
+# ── Where macOS apps and package managers put things ──────────
+
+# add_links DIR...: remove commands in the bin folders that are links into DIR.
+# Going by the target, not the name, keeps other programs with the same name safe.
+add_links() {
+  local dir link target base
+  while IFS=$'\t' read -r link target; do
+    base="${link%/*}"
+    while [ "${target#../}" != "$target" ]; do target="${target#../}"; base="${base%/*}"; done
+    case "$target" in /*) ;; *) target="$base/$target" ;; esac
+    for dir in "$@"; do
+      case "$target" in "$dir"|"$dir"/*) ;; *) continue ;; esac
+      if [ -w "${link%/*}" ]; then add "$link"
+      else note "$link belongs to root. Remove it with: sudo rm '$link'"; fi
+    done
+  done < <(find "$HOME/.local/bin" "$HOME/bin" /usr/local/bin -maxdepth 1 -type l -exec stat -f '%N%t%Y' {} + 2>/dev/null)
+}
+
+# add_app NAME.app...: remove an app and the commands that point into it.
+add_app() {
+  local app dir
+  for app in "$@"; do
+    for dir in /Applications "$HOME/Applications"; do add "$dir/$app"; done
+    add_links "/Applications/$app" "$HOME/Applications/$app"
+  done
+}
+
+# add_bundle ID...: remove everything macOS files under a bundle id, and its background jobs.
+add_bundle() {
+  local id kind
+  for id in "$@"; do
+    for kind in "Application Support" "Application Support/com.apple.sharedfilelist/com.apple.LSSharedFileList.ApplicationRecentDocuments" \
+                Caches Logs HTTPStorages WebKit "Saved Application State" Containers Preferences Preferences/ByHost; do
+      add "$LIB/$kind/$id" "$LIB/$kind/$id".*
+    done
+    for kind in "Group Containers" "Application Scripts"; do
+      add "$LIB/$kind/$id" "$LIB/$kind/$id".* "$LIB/$kind"/*."$id" "$LIB/$kind"/*."$id".*
+    done
+    add_job "$id" "$id.ShipIt"
+  done
+}
+
+# add_undo NAME...: remove Neovim undo files of anything edited inside a folder called NAME.
+add_undo() {
+  local name
+  for name in "$@"; do add "$HOME"/.local/state/nvim/undo/*%"$name"%*; done
+}
+
+_stop_job() {
+  launchctl bootout "gui/$UID/$1" 2>/dev/null || launchctl remove "$1" 2>/dev/null
+  ! launchctl print "gui/$UID/$1" >/dev/null 2>&1
+}
+# add_job LABEL...: unregister a launchd job and remove its plist.
+add_job() {
+  local label
+  for label in "$@"; do
+    if launchctl print "gui/$UID/$label" >/dev/null 2>&1; then add_step "unregister the background job $label" _stop_job "$label"; fi
+    add "$LIB/LaunchAgents/$label.plist"
+  done
+}
+
+_brew_cask() { brew uninstall --cask "$1"; }
+_brew_formula() { brew uninstall --formula "$1"; }
+# add_brew TOKEN...: uninstall Homebrew casks or formulae, and their cached downloads.
+add_brew() {
+  local token root f
+  for token in "$@"; do
+    for root in /opt/homebrew /usr/local; do
+      if [ -d "$root/Caskroom/$token" ]; then add_step "brew uninstall --cask $token" _brew_cask "$token"; fi
+      if [ -d "$root/Cellar/$token" ]; then add_step "brew uninstall --formula $token" _brew_formula "$token"; fi
+    done
+    for f in "$LIB/Caches/Homebrew/Cask/$token"--* "$LIB/Caches/Homebrew/$token"--*; do
+      [ ! -L "$f" ] || add "$LIB/Caches/Homebrew/downloads/$(basename "$(readlink "$f")")"
+      add "$f"
+    done
+  done
+}
+
+_npm_remove() { # PREFIX/lib/node_modules/PACKAGE
+  local prefix="${1%%/lib/node_modules/*}" npm
+  npm="$prefix/bin/npm"; [ -x "$npm" ] || npm="npm"
+  PATH="$prefix/bin:$PATH" "$npm" uninstall -g --prefix "$prefix" "${1#*/lib/node_modules/}" >/dev/null
+  case "$prefix" in */mise/installs/*) mise reshim ;; esac
+  [ ! -e "$1" ]
+}
+_bun_remove() {
+  PATH="$HOME/.bun/bin:$HOME/.local/share/mise/shims:$PATH" bun remove -g "$1" >/dev/null
+  [ ! -e "$HOME/.bun/install/global/node_modules/$1" ]
+}
+_pnpm_remove() { PNPM_HOME="$LIB/pnpm" PATH="$LIB/pnpm:$HOME/.local/share/mise/shims:$PATH" pnpm remove -g "$1" >/dev/null; }
+# add_npm PACKAGE...: uninstall global npm, bun or pnpm packages, for every Node version.
+add_npm() {
+  local pkg prefix dir
+  for pkg in "$@"; do
+    for prefix in /opt/homebrew /usr/local "$HOME/.local" "$HOME/.npm-global" "$HOME"/.nvm/versions/node/* \
+                  "$HOME"/.local/share/mise/installs/node/* "$HOME"/.asdf/installs/nodejs/* \
+                  "$HOME"/.local/share/fnm/node-versions/*/installation "$LIB/Application Support"/fnm/node-versions/*/installation; do
+      dir="$prefix/lib/node_modules/$pkg"
+      [ -e "$dir" ] && [ ! -L "$prefix" ] || continue
+      add_step "npm uninstall -g $pkg (in $prefix)" _npm_remove "$dir"
+    done
+    if [ -e "$HOME/.bun/install/global/node_modules/$pkg" ]; then add_step "bun remove -g $pkg" _bun_remove "$pkg"; fi
+    for dir in "$LIB"/pnpm/global/*/node_modules/"$pkg"; do add_step "pnpm remove -g $pkg" _pnpm_remove "$pkg"; done
+  done
+}
+
+# add_pytool PACKAGE...: remove Python tools installed with uv or pipx.
+add_pytool() {
+  local pkg dir
+  for pkg in "$@"; do
+    for dir in "$HOME/.local/share/uv/tools/$pkg" "$HOME/.local/pipx/venvs/$pkg" "$HOME/.local/share/pipx/venvs/$pkg"; do
+      add "$dir"; add_links "$dir"
+    done
+  done
+}
+
+# ── Your own work ─────────────────────────────────────────────
+
+_git() { git -c core.fsmonitor=false "$@" 2>/dev/null; }
+
+# unsaved_work DIR: names the first git checkout under DIR that would lose something.
+unsaved_work() {
+  local dotgit repo out
+  [ -n "$(find "$1" -name .git -prune -print -quit 2>/dev/null)" ] || return 0
+  _git --version >/dev/null || { echo "it has git checkouts and git isn't available to check them"; return; }
+  while IFS= read -r dotgit; do
+    repo="$(dirname "$dotgit")"
+    if ! out="$(_git -C "$repo" status --porcelain)"; then echo "git can't read $repo"; return; fi
+    if [ -n "$out" ]; then echo "$repo has uncommitted changes"; return; fi
+    if [ -d "$dotgit" ]; then      # a clone: its commits exist only here until they are pushed
+      out="$(_git -C "$repo" log --oneline -n 1 HEAD --branches --not --remotes)"
+      if [ -n "$out" ] || [ -n "$(_git -C "$repo" stash list)" ]; then echo "$repo has commits or stashes that were never pushed"; return; fi
+    elif [ -z "$(_git -C "$repo" for-each-ref --count=1 --contains HEAD refs/heads refs/remotes)" ]; then
+      echo "$repo has commits that are on no branch"; return
+    fi
+  done < <(find "$1" -name node_modules -prune -o -name .git -prune -print 2>/dev/null)
+}
+
+_worktree_remove() {
+  local main; main="$(_git -C "$1" rev-parse --path-format=absolute --git-common-dir)" || return 1
+  _git --git-dir="$main" worktree remove --force --force "$1"
+}
+
+# add_work DIR...: remove a folder that can hold your code, unless something in it
+# is uncommitted or unpushed. Returns 1 if a folder is kept.
+add_work() {
+  local dir why dotgit kept=0
+  for dir in "$@"; do
+    [ -d "$dir" ] || continue
+    why="$(unsaved_work "$dir")"
+    if [ -n "$why" ]; then note "$dir is kept: $why."; kept=1; continue; fi
+    while IFS= read -r dotgit; do
+      add_step "git worktree remove $(dirname "$dotgit")" _worktree_remove "$(dirname "$dotgit")"
+    done < <(find "$dir" -name node_modules -prune -o -name .git -type f -prune -print 2>/dev/null)
+    add "$dir"
+  done
+  return "$kept"
+}
+
+# add_home DIR SUB: remove DIR, but if DIR/SUB holds unsaved work, only what is around it.
+add_home() {
+  local child
+  if add_work "$1/$2"; then add "$1"; return; fi
+  for child in "$1"/* "$1"/.[!.]* "$1"/..?*; do
+    [ "$child" = "$1/$2" ] || add "$child"
+  done
+}
+
+# ── Running programs ──────────────────────────────────────────
+
+# procs REGEX: "pid program" for each running program whose path matches.
+procs() { ps -axo pid=,comm= | grep -E -e "^ *[0-9]+ ($1)\$"; }
+
+# script_procs REGEX: the same for scripts that show up as node, bun or python.
+script_procs() { ps -axo pid=,args= | grep -E -e "^ *[0-9]+ ([^ ]*/)?(node|bun|deno|[Pp]ython[0-9.]*)( -[^ ]+)* ($1)( |\$)" | cut -c1-160; }
+
+# require_quit NAME REGEX: stop here if the program is still running.
+require_quit() {
+  local found; found="$(procs "$2"; script_procs "$2")"
+  [ -n "$found" ] || return 0
+  echo "$1 is still running:"; echo "$found"
+  stop_unless_dry_run "$1"
+}
+stop_unless_dry_run() {
+  if [ "$DRY_RUN" = 1 ]; then echo "(A real run would stop here until you quit it.)"; echo; return 0; fi
+  echo "Error: quit $1, then run this again" >&2; exit "$EXIT_RUNNING"
+}
+
+# confirm: ask for a typed "yes", unless --yes was given.
+confirm() {
+  local answer
+  [ "$ASSUME_YES" = 0 ] || return 0
+  echo; printf 'This cannot be undone. Type "yes" to continue: '
+  read -r answer || answer=""
+  [ "$answer" = "yes" ] || { echo "Cancelled. Nothing was changed."; exit 1; }
+}
+
+forget_prefs() {
+  local name; name="$(basename "$1" .plist)"
+  case "$1" in
+    "$LIB"/Preferences/ByHost/*.plist) defaults -currentHost delete "${name%.*}" >/dev/null 2>&1 ;;
+    "$LIB"/Preferences/*.plist) defaults delete "$name" >/dev/null 2>&1 ;;
+  esac
+}
+
+run_removal() {
+  local title="$1" i n tmp rc out failed=0
+  n=$(( ${#PATHS[@]} + ${#EMPTY_DIRS[@]} + ${#KEY_SERVICES[@]} + ${#EDIT_FILES[@]} + ${#STEP_NAMES[@]} ))
+  if [ "$n" -eq 0 ]; then
+    echo "$NOTHING_LEFT $title."
+  else
+    echo "This will permanently remove $title:"
+    for ((i=0; i<${#STEP_NAMES[@]}; i++)); do echo "  step      ${STEP_NAMES[i]}"; done
+    for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do echo "  keychain  ${KEY_SERVICES[i]} (${KEY_ACCOUNTS[i]})"; done
+    for ((i=0; i<${#EDIT_FILES[@]}; i++)); do
+      echo "  lines in  ${EDIT_FILES[i]}"
+      grep -E -e "${EDIT_PATTERNS[i]}" "${EDIT_FILES[i]}" | sed 's/^ */              - /'
+    done
+    for ((i=0; i<${#PATHS[@]}; i++)); do
+      if out="$(du -sh "${PATHS[i]}" 2>/dev/null)" && [ -n "$out" ]; then
+        printf '  delete  %s\n' "$out"
+      else
+        printf '  delete  ?\t%s\n' "${PATHS[i]}"
+      fi
+    done
+    for ((i=0; i<${#EMPTY_DIRS[@]}; i++)); do echo "  rmdir?    ${EMPTY_DIRS[i]} (if empty)"; done
+  fi
+  for ((i=0; i<${#NOTES[@]}; i++)); do echo "Note: ${NOTES[i]}"; done
+  [ "$n" -gt 0 ] || return 0
+  if [ "$DRY_RUN" = 1 ]; then echo "Dry run: nothing was changed."; return 0; fi
+
+  confirm
+  for ((i=0; i<${#STEP_FUNCS[@]}; i++)); do
+    "${STEP_FUNCS[i]}" "${STEP_ARGS[i]}" || { echo "FAILED: ${STEP_NAMES[i]}"; failed=1; }
+  done
+  for ((i=0; i<${#KEY_SERVICES[@]}; i++)); do
+    security delete-generic-password -s "${KEY_SERVICES[i]}" -a "${KEY_ACCOUNTS[i]}" >/dev/null 2>&1
+    if key_exists "${KEY_SERVICES[i]}" "${KEY_ACCOUNTS[i]}"; then echo "STILL THERE: keychain item ${KEY_SERVICES[i]}"; failed=1; fi
+  done
+  for ((i=0; i<${#EDIT_FILES[@]}; i++)); do
+    tmp="$(mktemp "${EDIT_FILES[i]}.tmp.XXXXXX")" || tmp=""
+    if [ -n "$tmp" ] && cp -p "${EDIT_FILES[i]}" "$tmp"; then
+      grep -vE -e "${EDIT_PATTERNS[i]}" "${EDIT_FILES[i]}" > "$tmp"
+      rc=$?
+      if [ "$rc" -gt 1 ]; then
+        rm -f "$tmp"
+        echo "FAILED: could not filter ${EDIT_FILES[i]}"; failed=1
+      elif [[ "${EDIT_FILES[i]}" == *.fish ]] && command -v fish >/dev/null 2>&1 && ! fish -n "$tmp" >/dev/null 2>&1; then
+        rm -f "$tmp"
+        echo "FAILED: editing ${EDIT_FILES[i]} would break fish syntax, so it was not changed"; failed=1
+      elif mv -f "$tmp" "${EDIT_FILES[i]}"; then
+        echo "Edited ${EDIT_FILES[i]}"
+      else
+        rm -f "$tmp"
+        echo "FAILED: could not update ${EDIT_FILES[i]}"; failed=1
+      fi
+    else
+      [ -n "$tmp" ] && rm -f "$tmp"
+      echo "FAILED: could not prepare temp file for ${EDIT_FILES[i]}, so it was not edited"; failed=1
+    fi
+  done
+  for ((i=0; i<${#PATHS[@]}; i++)); do
+    forget_prefs "${PATHS[i]}"
+    rm -rf -- "${PATHS[i]}"
+    if [ -e "${PATHS[i]}" ] || [ -L "${PATHS[i]}" ]; then echo "STILL THERE: ${PATHS[i]}"; failed=1; fi
+  done
+  for ((i=0; i<${#EMPTY_DIRS[@]}; i++)); do
+    if [ -d "${EMPTY_DIRS[i]}" ] && [ -z "$(find "${EMPTY_DIRS[i]}" -mindepth 1 -maxdepth 1 ! -name .DS_Store 2>/dev/null | head -n 1)" ]; then
+      rm -f -- "${EMPTY_DIRS[i]}/.DS_Store"
+      rmdir -- "${EMPTY_DIRS[i]}" 2>/dev/null || { echo "STILL THERE: ${EMPTY_DIRS[i]}"; failed=1; }
+    fi
+  done
+
+  echo
+  if [ "$failed" = 0 ]; then echo "Done. Everything listed for $title is gone."
+  else
+    echo "Finished, but some items could not be removed (see above)."
+    echo 'For "Operation not permitted", give your terminal Full Disk Access in System Settings > Privacy & Security, then run this again.'
+    return 1
+  fi
+}
